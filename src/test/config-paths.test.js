@@ -55,7 +55,8 @@ async function load(configGrants, config)
 
 function files(t, ...names)
 {
-	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'drawio-config-')));
+	// Match production's native canonical paths (Windows TEMP may use 8.3 names).
+	const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'drawio-config-')));
 	t.after(() => fs.rmSync(root, {recursive: true, force: true}));
 
 	return names.map((name) =>
