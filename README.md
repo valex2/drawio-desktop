@@ -1,3 +1,12 @@
+Personal fork: queued saves
+--------------------------
+
+This branch adds per-file save queues, revision checks, atomic replacement and
+retained local history. See [Queued saves and recovery](doc/QUEUED_SAVES.md) for
+behavior, recovery instructions and the limits with external writers. It does
+not change the core editor submodule or install a modified application. Official
+auto-updates are disabled for builds made from this branch.
+
 About
 ----- 
 
