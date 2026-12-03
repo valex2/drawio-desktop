@@ -14,6 +14,7 @@ import { getUpdateMode, getReleaseUrl } from './update-mode.js';
 import { listExportFiles, lexists, openExportFile } from './export-files.js';
 import { getSystem32Path } from './system-path.js';
 import { writeBackupFile } from './backup-file.js';
+import { FileRevisions } from './file-revisions.js';
 import { getPrintOptions } from './print-options.js';
 import { readPngXml } from './png-xml.js';
 import { readPdfXml } from './pdf-xml.js';
@@ -1909,6 +1910,8 @@ app.whenReady().then(() =>
 	    }, {
 	      label: 'File',
 	      submenu: [
+	        {label: 'Show Saved Revisions', click: showSavedRevisions},
+	        { type: 'separator' },
 	        { role: 'close' }
 	      ]
 	    }, {
@@ -3114,6 +3117,25 @@ const DRAFT_EXT = '.dtmp';
 const BKP_PREFEX = '.$';
 const OLD_BKP_PREFEX = '~$';
 const BKP_EXT = '.bkp';
+let fileRevisions;
+
+function getFileRevisions()
+{
+	if (fileRevisions == null)
+	{
+		fileRevisions = new FileRevisions({
+			historyRoot: path.join(app.getPath('userData'), 'file-history'), io: fsProm
+		});
+	}
+	return fileRevisions;
+}
+
+async function writableTarget(file)
+{
+	await assertWritablePath(file);
+	return (await canonicalisePath(file)).realpath;
+}
+
 
 /**
  * Checks the file content type
@@ -3355,11 +3377,6 @@ function checkFileContent(body, enc)
 	}
 
 	return false;
-};
-
-function isConflict(origStat, stat)
-{
-	return stat != null && origStat != null && stat.mtimeMs != origStat.mtimeMs;
 };
 
 function reqStr(v, name)
@@ -3633,20 +3650,10 @@ async function saveDraft(fileObject, data)
 		throw new Error('Invalid file data');
 	}
 
-	await assertWritablePath(draftFileName);
-
-	let draftFh;
-
-	try
-	{
-		draftFh = await fsProm.open(draftFileName, O_SYNC | O_CREAT | O_WRONLY | O_TRUNC);
-		await fsProm.writeFile(draftFh, data, 'utf8');
-		await draftFh.sync(); // Flush to disk
-	}
-	finally
-	{
-		await draftFh?.close();
-	}
+	await getFileRevisions().save({
+		data: Buffer.from(data, 'utf8'), history: false,
+		authorize: () => writableTarget(draftFileName)
+	});
 
 	if (isWin)
 	{
@@ -3707,154 +3714,56 @@ async function saveFile(fileObject, data, origStat, overwrite, defEnc)
 		throw new Error('bad arg: fileObject.path');
 	}
 
-	await assertWritablePath(fileObject.path);
-
-	var retryCount = 0;
-	var backupCreated = false;
-	var bkpPath = path.join(path.dirname(fileObject.path), BKP_PREFEX + path.basename(fileObject.path) + BKP_EXT);
-	const oldBkpPath = path.join(path.dirname(fileObject.path), OLD_BKP_PREFEX + path.basename(fileObject.path) + BKP_EXT);
-	var writeEnc = defEnc || fileObject.encoding;
-
-	var writeFile = async function()
-	{
-		let fh;
-
-		try
+	const file = fileObject.path;
+	const bkpPath = path.join(path.dirname(file), BKP_PREFEX + path.basename(file) + BKP_EXT);
+	const oldBkpPath = path.join(path.dirname(file), OLD_BKP_PREFEX + path.basename(file) + BKP_EXT);
+	let backupCreated = false;
+	const stat = await getFileRevisions().save({
+		data: Buffer.from(data, defEnc || fileObject.encoding || 'utf8'),
+		expected: origStat, overwrite, history: enableStoreBkp,
+		authorize: () => writableTarget(file),
+		backup: async (contents) =>
 		{
-			// O_SYNC is for sync I/O and reduce risk of file corruption
-			fh = await fsProm.open(fileObject.path, O_SYNC | O_CREAT | O_WRONLY | O_TRUNC);
-			await fsProm.writeFile(fh, data, writeEnc);
-			await fh.sync(); // Flush to disk
-		}
-		finally
-		{
-			await fh?.close();
-		}
-
-		let stat2 = await fsProm.stat(fileObject.path);
-		// Workaround for possible writing errors is to check the written
-		// contents of the file and retry 3 times before showing an error
-		let writtenData = await fsProm.readFile(fileObject.path, writeEnc);
-		
-		if (data != writtenData)
-		{
-			retryCount++;
-			
-			if (retryCount < 3)
-			{
-				return await writeFile();
-			}
-			else
-			{
-				throw new Error('all saving trials failed');
-			}
-		}
-		else
-		{
-			//We'll keep the backup file in case the original file is corrupted. TODO When should we delete the backup file?
-			if (backupCreated)
-			{
-				//fs.unlink(bkpPath, (err) => {}); //Ignore errors!
-
-				//Delete old backup file with old prefix
-				if (fs.existsSync(oldBkpPath))
-				{
-					try
-					{
-						await assertWritablePath(oldBkpPath);
-						fs.unlink(oldBkpPath, (err) => {}); //Ignore errors
-					}
-					catch (e) {} //Ignore — path failed authorisation, skip cleanup.
-				}
-			}
-
-			return stat2;
-		}
-	};
-	
-	async function doSaveFile(isNew)
-	{
-		if (enableStoreBkp && !isNew)
-		{
-			//Copy file to backup file (after conflict and stat is checked)
+			if (!enableStoreBkp) return;
 			try
 			{
-				// An unsafe backup is skipped like other backup failures. The
-				// replacement also handles links planted after this check.
+				// Legacy rolling recovery remains best effort. Immutable history
+				// has already been written before attempting this backup.
 				await assertWritablePath(bkpPath);
-				let fileContent = await fsProm.readFile(fileObject.path, writeEnc);
-				await writeBackupFile(bkpPath, fileContent, writeEnc);
+				await writeBackupFile(bkpPath, contents);
 				backupCreated = true;
-			}
-			catch (e) 
-			{
-				if (__DEV__)
+				if (isWin)
 				{
-					console.log('Backup file writing failed', e); //Ignore
+					const child = spawn(getSystem32Path('attrib.exe'), ['+h', bkpPath]);
+					child.on('error', () => {});
 				}
 			}
-			finally 
+			catch (e)
 			{
-				if (isWin && backupCreated)
-				{
-					try
-					{
-						// Add Hidden attribute:
-						var child = spawn(getSystem32Path('attrib.exe'), ['+h', bkpPath]);
-						child.on('error', function(err) 
-						{
-							console.log('hiding backup file error: ' + err);
-						});
-					} catch(e) {}
-				}
+				if (__DEV__) console.log('Backup file writing failed', e);
 			}
 		}
+	});
 
-		return await writeFile();
-	};
-	
-	if (overwrite)
+	if (backupCreated && fs.existsSync(oldBkpPath))
 	{
-		return await doSaveFile(true);
-	}
-	else
-	{
-		let stat = fs.existsSync(fileObject.path)?
-					await fsProm.stat(fileObject.path) : null;
-
-		if (stat && isConflict(origStat, stat))
+		try
 		{
-			throw new Error('conflict');
+			await assertWritablePath(oldBkpPath);
+			await fsProm.unlink(oldBkpPath);
 		}
-		else
-		{
-			return await doSaveFile(stat == null);
-		}
+		catch (e) {} // Best-effort cleanup of the old backup prefix.
 	}
+	return stat;
 };
 
 async function writeFile(filePath, data, enc)
 {
-	if (!checkFileContent(data, enc))
-	{
-		throw new Error('Invalid file data');
-	}
-
-	await assertWritablePath(filePath);
-
-	let fh;
-
-	try
-	{
-		// O_SYNC is for sync I/O and reduce risk of file corruption
-		fh = await fsProm.open(filePath, O_SYNC | O_CREAT | O_WRONLY | O_TRUNC);
-		await fsProm.writeFile(fh, data, enc);
-		await fh.sync(); // Flush to disk
-	}
-	finally
-	{
-		await fh?.close();
-	}
+	if (!checkFileContent(data, enc)) throw new Error('Invalid file data');
+	await getFileRevisions().save({
+		data: Buffer.from(data, enc || 'utf8'), history: enableStoreBkp,
+		authorize: () => writableTarget(filePath)
+	});
 };
 
 function getDocumentsFolder()
@@ -3925,7 +3834,10 @@ async function readFile(webContents, filename, encoding)
 {
 	await assertReadablePath(webContents, filename);
 
-	let data = await fsProm.readFile(filename, encoding);
+	const canonical = (await canonicalisePath(filename)).realpath;
+	const snapshot = await getFileRevisions().snapshot(canonical);
+	if (snapshot == null) throw Object.assign(new Error('File no longer exists'), {code: 'ENOENT'});
+	const data = encoding == null ? snapshot.data : snapshot.data.toString(encoding);
 
 	// Mermaid (.mmd/.mermaid) files are plain text that checkFileContent does
 	// not recognise as a known diagram format; allow them through by extension
@@ -3934,6 +3846,7 @@ async function readFile(webContents, filename, encoding)
 
 	if (checkFileContent(data, encoding) || isMermaid)
 	{
+		getFileRevisions().rememberRead(webContents, canonical, snapshot);
 		return data;
 	}
 
@@ -3944,7 +3857,7 @@ async function fileStat(webContents, file)
 {
 	await assertReadablePath(webContents, file);
 
-	return await fsProm.stat(file);
+	return await getFileRevisions().descriptor(webContents, (await canonicalisePath(file)).realpath);
 }
 
 async function isFileWritable(webContents, file)
@@ -4245,3 +4158,27 @@ ipcMain.on("rendererReq", async (event, args) =>
 		event.reply('mainResp', {error: true, msg: e.message, e: e, reqId: args.reqId});
 	}
 });
+
+// This opens app-owned history, never a path supplied by renderer content.
+async function showSavedRevisions()
+{
+	try
+	{
+		const revisions = getFileRevisions();
+		const owner = BrowserWindow.getFocusedWindow()?.webContents;
+		const files = owner == null ? [] : fileWatcher.watchedPaths(owner);
+		let directory = revisions.historyRoot;
+		if (files.length === 1)
+		{
+			const canonical = (await canonicalisePath(files[0])).realpath;
+			directory = revisions.historyDirectory(canonical);
+		}
+		await fsProm.mkdir(directory, {recursive: true, mode: 0o700});
+		const error = await shell.openPath(directory);
+		if (error) throw new Error(error);
+	}
+	catch (e)
+	{
+		dialog.showErrorBox('Saved revisions', e.message);
+	}
+}

@@ -7,6 +7,7 @@ import path from 'path';
 import vm from 'vm';
 import { pathToFileURL } from 'url';
 import { writeBackupFile } from '../main/backup-file.js';
+import { FileRevisions } from '../main/file-revisions.js';
 import { ConfigPathGrants } from '../main/config-paths.js';
 
 const original = '<mxfile><diagram name="ATTACKER-CONTROLLED-BACKUP-MARKER"/></mxfile>';
@@ -24,11 +25,13 @@ function section(start, end)
 	return source.slice(from, to);
 }
 const helpers = section('function blessPath(p)', '// Paths declared') + '\n' +
-	section('const { O_SYNC, O_CREAT, O_WRONLY, O_TRUNC, O_RDONLY }', 'function getDocumentsFolder()');
+	section('const { O_SYNC, O_CREAT, O_WRONLY, O_TRUNC, O_RDONLY }', 'function getDocumentsFolder()') + '\n' +
+	section('async function readFile(webContents', 'async function isFileWritable(');
 
 function fixture(t)
 {
-	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'drawio-backup-')));
+	// Match production's native canonical paths (Windows TEMP may use 8.3 names).
+	const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'drawio-backup-')));
 	t.after(() => fs.rmSync(root, {recursive: true, force: true}));
 	const directory = path.join(root, 'diagrams');
 	const privateDir = path.join(root, 'private');
@@ -42,7 +45,7 @@ function fixture(t)
 	fs.writeFileSync(target, sentinel);
 	const files = Object.create(fs.promises);
 	const context = vm.createContext({
-		fs, fsProm: files, path, Buffer, TextDecoder, writeBackupFile,
+		fs, fsProm: files, path, Buffer, TextDecoder, writeBackupFile, FileRevisions,
 		app: {getPath: () => userData}, appBaseDir: appDir + path.sep,
 		blessedPaths: new Set(), configPathGrants: new ConfigPathGrants(fs, null, async () => true),
 		persistBlessedPaths: () => {},
@@ -109,6 +112,44 @@ function mapDrive(f)
 
 describe('GUI save authorisation', () =>
 {
+	test('concurrent GUI saves reject the stale writer', async (t) =>
+	{
+		const f = fixture(t);
+		const base = fs.statSync(f.diagram);
+		const results = await Promise.allSettled([
+			f.context.saveFile({path: f.diagram}, edited, base, false),
+			f.context.saveFile({path: f.diagram}, original, base, false)
+		]);
+		assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+		assert.equal(results.find(r => r.status === 'rejected').reason.message, 'conflict');
+		// Authorization uses async filesystem calls before the per-file queue.
+		// Either request may arrive first; the successful one's bytes must remain.
+		const winner = results.findIndex(r => r.status === 'fulfilled');
+		assert.equal(fs.readFileSync(f.diagram, 'utf8'), [edited, original][winner]);
+	});
+
+	test('readFile and fileStat retain the revision actually opened by the window', async (t) =>
+	{
+		const f = fixture(t);
+		const owner = {};
+		assert.equal(await f.context.readFile(owner, f.diagram, 'utf8'), original);
+		await f.save();
+		const base = await f.context.fileStat(owner, f.diagram);
+		await assert.rejects(f.context.saveFile({path: f.diagram}, original, base, false), /conflict/);
+		assert.equal(fs.readFileSync(f.diagram, 'utf8'), edited);
+	});
+
+	test('explicit GUI overwrite keeps both rolling backup and saved revisions', async (t) =>
+	{
+		const f = fixture(t);
+		await f.context.saveFile({path: f.diagram}, edited, null, true);
+		assert.equal(fs.readFileSync(f.backup, 'utf8'), original);
+		const store = f.context.getFileRevisions();
+		const bucket = store.historyDirectory(f.diagram);
+		const [revision] = fs.readdirSync(bucket);
+		assert.equal(fs.readFileSync(path.join(bucket, revision, 'before.drawio'), 'utf8'), original);
+	});
+
 	test('normal saves retain the previous diagram and replace an existing backup', async (t) =>
 	{
 		const f = fixture(t);
@@ -337,15 +378,15 @@ describe('GUI save authorisation', () =>
 		const probe = path.join(f.root, 'probe');
 		if (!symlink(t, f.target, probe)) return;
 		let planted = false;
-		f.files.readFile = async (...args) =>
+		const authorize = f.context.assertWritablePath;
+		f.context.assertWritablePath = async (file) =>
 		{
-			const data = await fs.promises.readFile(...args);
-			if (!planted && args[0] === f.diagram)
+			await authorize(file);
+			if (!planted && file === f.backup)
 			{
 				fs.symlinkSync(f.target, f.backup, 'file');
 				planted = true;
 			}
-			return data;
 		};
 		await f.save();
 		assert.ok(planted);
@@ -359,7 +400,12 @@ describe('GUI save authorisation', () =>
 	{
 		const f = fixture(t);
 		fs.writeFileSync(f.backup, 'OLDER BACKUP');
-		t.mock.method(fs.promises, 'rename', async () => { throw new Error('rename failed'); });
+		const rename = fs.promises.rename;
+		t.mock.method(fs.promises, 'rename', async (from, to) =>
+		{
+			if (to === f.backup) throw new Error('rename failed');
+			return rename(from, to);
+		});
 		await f.save();
 		assert.equal(fs.readFileSync(f.diagram, 'utf8'), edited);
 		assert.equal(fs.readFileSync(f.backup, 'utf8'), 'OLDER BACKUP');
