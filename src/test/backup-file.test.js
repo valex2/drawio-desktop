@@ -122,7 +122,10 @@ describe('GUI save authorisation', () =>
 		]);
 		assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
 		assert.equal(results.find(r => r.status === 'rejected').reason.message, 'conflict');
-		assert.equal(fs.readFileSync(f.diagram, 'utf8'), edited);
+		// Authorization uses async filesystem calls before the per-file queue.
+		// Either request may arrive first; the successful one's bytes must remain.
+		const winner = results.findIndex(r => r.status === 'fulfilled');
+		assert.equal(fs.readFileSync(f.diagram, 'utf8'), [edited, original][winner]);
 	});
 
 	test('readFile and fileStat retain the revision actually opened by the window', async (t) =>
